@@ -1,5 +1,5 @@
 import tkinter as tk
-from tkinter import filedialog
+from tkinter import filedialog, ttk
 from tkinter import PhotoImage
 import json
 import os
@@ -10,6 +10,10 @@ from PIL import Image, ImageTk, ImageDraw, ImageFont
 import io
 import shutil
 import time
+import sqlite3
+import base64
+import re
+from datetime import datetime
 
 
 class PDFStamperApp:
@@ -28,7 +32,7 @@ class PDFStamperApp:
         self.config = self.load_config()
         
         # Variablen
-        self.version = "1.3.0"
+        self.version = "1.4.0"
         self.current_pdf = None
         self.pdf_document = None
         self.current_page = 0
@@ -39,7 +43,9 @@ class PDFStamperApp:
         self.file_paths = []  # Index-Liste: Position in Listbox → vollständiger Pfad
         self.page_positions = []   # (page_index, y_start, y_end) für alle sichtbaren Seiten
         self.page_photo_refs = []  # Referenzen auf PhotoImage-Objekte (verhindert GC)
-        self.stamped_pages = set() # Seitenindizes auf denen ein Stempel platziert wurde
+        self.stamped_pages = set()     # Seitenindizes auf denen ein Stempel platziert wurde
+        self.stamp_placements = []     # [(page_num, stamp_path, stamp_bytes, x0,y0,x1,y1)]
+        self.is_reconstruction = False # True wenn aktuelle PDF aus der DB rekonstruiert wurde
         self._fa_icons = {}        # PhotoImage-Referenzen (verhindert GC)
         self.auto_save_var = tk.BooleanVar(value=self.config.get("auto_save", False))
         self.auto_delete_var=tk.BooleanVar(value=self.config.get("auto_delete", False))
@@ -69,6 +75,7 @@ class PDFStamperApp:
 
         # Überwachung starten
         self.watch_folder()
+        self.init_db()
         
     def load_config(self):
         """Konfiguration laden oder Standard erstellen"""
@@ -84,15 +91,18 @@ class PDFStamperApp:
             "auto_delete": False,
             "auto_delete_time": 12,
             "auto_move_sonstige": False,
-            "simple_stamp_mode": False
+            "simple_stamp_mode": False,
+            "db_path": str(Path(self.app_path) / "stempel_db.sqlite")
         }
         
         if os.path.exists(self.config_file):
             try:
                 with open(self.config_file, 'r', encoding='utf-8') as f:
                     config = json.load(f)
-                    
-                    return config
+                for k, v in default_config.items():
+                    if k not in config:
+                        config[k] = v
+                return config
             except:
                 return default_config
         return default_config
@@ -329,7 +339,9 @@ class PDFStamperApp:
         file_menu.add_separator()
         file_menu.add_command(label="Beenden",       command=self.root.quit)
 
-        menubar.add_command(label="Einstellungen", command=self.show_settings)
+        menubar.add_command(label="Einstellungen",    command=self.show_settings)
+        menubar.add_command(label="Protokoll-Archiv", command=self.show_db_browser)
+        menubar.add_command(label="Drucken",          command=self.print_current_pdf)
 
         info_menu = _menu(menubar)
         menubar.add_cascade(label="?", menu=info_menu)
@@ -446,7 +458,8 @@ class PDFStamperApp:
                                        font=self.F_SMALL, anchor="w", padx=10)
         self.filename_label.pack(fill=tk.BOTH, expand=True)
 
-        canvas_panel = tk.Frame(right_frame, bg=self.C_BORDER, highlightthickness=0)
+        self.canvas_panel = tk.Frame(right_frame, bg=self.C_BORDER, highlightthickness=0)
+        canvas_panel = self.canvas_panel
         canvas_panel.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
         self.pdf_canvas = tk.Canvas(canvas_panel, bg=self.C_CANVAS_BG, highlightthickness=0)
         h_sb = tk.Scrollbar(canvas_panel, orient=tk.HORIZONTAL,
@@ -464,6 +477,7 @@ class PDFStamperApp:
         self.pdf_canvas.bind('<MouseWheel>', self.on_mousewheel)
         self.pdf_canvas.bind('<Button-4>',   self.on_mousewheel)
         self.pdf_canvas.bind('<Button-5>',   self.on_mousewheel)
+        self.canvas_panel.bind('<Configure>', self._on_pdf_canvas_resize)
 
         self.load_stamps()
     
@@ -842,8 +856,14 @@ class PDFStamperApp:
         except Exception as e:
             self._msgbox("Fehler", f"PDF konnte nicht geöffnet werden:\n{str(e)}", kind="error")
     
+    def _on_pdf_canvas_resize(self, event):
+        """Debounced Re-Render beim Ändern der Canvas-Größe (Doppelseiten-Umschaltung)."""
+        if hasattr(self, '_canvas_resize_id'):
+            self.root.after_cancel(self._canvas_resize_id)
+        self._canvas_resize_id = self.root.after(150, self.display_all_pages)
+
     def display_all_pages(self):
-        """Alle PDF-Seiten vertikal gestapelt im Canvas anzeigen"""
+        """Alle PDF-Seiten im Canvas anzeigen – bei genügend Breite zwei Seiten nebeneinander."""
         if not self.pdf_document:
             return
 
@@ -851,32 +871,68 @@ class PDFStamperApp:
         self.page_positions = []
         self.page_photo_refs = []
 
-        gap = 10
-        current_y = gap
-        max_width = 0
+        gap      = 10
+        mat      = fitz.Matrix(self.zoom, self.zoom)
+        self.pdf_canvas.update_idletasks()
+        canvas_w = self.pdf_canvas.winfo_width()
+        n_pages  = len(self.pdf_document)
 
-        for page_num in range(len(self.pdf_document)):
-            page = self.pdf_document[page_num]
-            mat = fitz.Matrix(self.zoom, self.zoom)
-            pix = page.get_pixmap(matrix=mat)
+        first_pix = self.pdf_document[0].get_pixmap(matrix=mat)
+        page_w    = first_pix.width
 
-            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            photo = ImageTk.PhotoImage(img)
-            self.page_photo_refs.append(photo)
+        # Doppelseite wenn Platz für zwei Seiten + drei Lücken vorhanden (und Canvas bereits gemessen)
+        dual = canvas_w > 1 and canvas_w >= 2 * page_w + 3 * gap
 
-            self.pdf_canvas.create_image(gap, current_y, anchor=tk.NW, image=photo)
-            self.page_positions.append((page_num, current_y, current_y + pix.height))
-            current_y += pix.height + gap
-            max_width = max(max_width, pix.width)
+        current_y      = gap
+        total_content_w = 0
 
-        self.pdf_canvas.configure(scrollregion=(0, 0, max_width + 2 * gap, current_y))
-        self.page_label.config(text=f"{len(self.pdf_document)} Seite(n)")
+        if dual:
+            x_left  = max(gap, (canvas_w - (2 * page_w + gap)) // 2)
+            x_right = x_left + page_w + gap
+
+            page_num = 0
+            while page_num < n_pages:
+                pix_l  = self.pdf_document[page_num].get_pixmap(matrix=mat)
+                img_l  = Image.frombytes("RGB", [pix_l.width, pix_l.height], pix_l.samples)
+                photo_l = ImageTk.PhotoImage(img_l)
+                self.page_photo_refs.append(photo_l)
+                self.pdf_canvas.create_image(x_left, current_y, anchor=tk.NW, image=photo_l)
+                self.page_positions.append((page_num, x_left, current_y, x_left + pix_l.width, current_y + pix_l.height))
+                row_h = pix_l.height
+                total_content_w = max(total_content_w, x_left + pix_l.width)
+                page_num += 1
+
+                if page_num < n_pages:
+                    pix_r   = self.pdf_document[page_num].get_pixmap(matrix=mat)
+                    img_r   = Image.frombytes("RGB", [pix_r.width, pix_r.height], pix_r.samples)
+                    photo_r = ImageTk.PhotoImage(img_r)
+                    self.page_photo_refs.append(photo_r)
+                    self.pdf_canvas.create_image(x_right, current_y, anchor=tk.NW, image=photo_r)
+                    self.page_positions.append((page_num, x_right, current_y, x_right + pix_r.width, current_y + pix_r.height))
+                    row_h = max(row_h, pix_r.height)
+                    total_content_w = max(total_content_w, x_right + pix_r.width)
+                    page_num += 1
+
+                current_y += row_h + gap
+        else:
+            for page_num in range(n_pages):
+                pix   = self.pdf_document[page_num].get_pixmap(matrix=mat)
+                img   = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                photo = ImageTk.PhotoImage(img)
+                self.page_photo_refs.append(photo)
+                self.pdf_canvas.create_image(gap, current_y, anchor=tk.NW, image=photo)
+                self.page_positions.append((page_num, gap, current_y, gap + pix.width, current_y + pix.height))
+                current_y      += pix.height + gap
+                total_content_w = max(total_content_w, pix.width)
+
+        self.pdf_canvas.configure(scrollregion=(0, 0, total_content_w + gap, current_y))
+        self.page_label.config(text=f"{n_pages} Seite(n)")
 
     def scroll_to_page(self, page_num):
         """Canvas zu einer bestimmten Seite scrollen"""
         if not self.page_positions or page_num >= len(self.page_positions):
             return
-        _, y_start, _ = self.page_positions[page_num]
+        _, _x0, y_start, _x1, _ = self.page_positions[page_num]
         scrollregion = self.pdf_canvas.cget("scrollregion")
         if scrollregion:
             total_height = float(scrollregion.split()[3])
@@ -918,13 +974,14 @@ class PDFStamperApp:
         canvas_y = self.pdf_canvas.canvasy(event.y)
 
         # Ermitteln auf welcher Seite der Klick landete
-        gap = 10
         clicked_page = None
+        page_x_start = 0
         page_y_start = 0
-        for page_num, y_start, y_end in self.page_positions:
-            if y_start <= canvas_y <= y_end:
+        for page_num, x0, y0, x1, y1 in self.page_positions:
+            if x0 <= canvas_x <= x1 and y0 <= canvas_y <= y1:
                 clicked_page = page_num
-                page_y_start = y_start
+                page_x_start = x0
+                page_y_start = y0
                 break
 
         if clicked_page is None:
@@ -934,7 +991,7 @@ class PDFStamperApp:
         page = self.pdf_document[clicked_page]
 
         # Canvas-Koordinaten in PDF-Koordinaten umrechnen
-        pdf_x = (canvas_x - gap) / self.zoom
+        pdf_x = (canvas_x - page_x_start) / self.zoom
         pdf_y = (canvas_y - page_y_start) / self.zoom
 
         try:
@@ -954,6 +1011,10 @@ class PDFStamperApp:
 
             page.insert_image(rect, stream=img_byte_arr)
             self.stamped_pages.add(clicked_page)
+            self.stamp_placements.append((
+                clicked_page, self.selected_stamp, img_byte_arr,
+                rect.x0, rect.y0, rect.x1, rect.y1
+            ))
             self.display_all_pages()
 
         except Exception as e:
@@ -1073,8 +1134,33 @@ class PDFStamperApp:
                 except Exception:
                     pass
 
+    def _save_reconstruction(self):
+        """Rekonstruierte PDF per Dateidialog speichern – kein DFQ, kein Archivieren."""
+        if not self.pdf_document:
+            return
+        pdf_filename = os.path.basename(self.current_pdf or "rekonstruktion.pdf")
+        out_path = filedialog.asksaveasfilename(
+            initialfile=pdf_filename,
+            defaultextension=".pdf",
+            filetypes=[("PDF Dateien", "*.pdf")],
+            title="Rekonstruierte PDF speichern"
+        )
+        if not out_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+            self.pdf_document.save(out_path)
+            self.filename_label.config(text=f"Gespeichert: {os.path.basename(out_path)}", fg=self.C_PRIMARY)
+            self.close_pdf()
+        except Exception as e:
+            self._msgbox("Fehler", f"Speichern fehlgeschlagen:\n{str(e)}", kind="error")
+
     def save_pdf(self):
         """Gestempelte PDF speichern – je nach Modus mit oder ohne DFQ/Archiv"""
+        if self.is_reconstruction:
+            self._save_reconstruction()
+            return
+
         if self.config.get("simple_stamp_mode", False):
             self.save_pdf_simple()
             return
@@ -1138,8 +1224,8 @@ class PDFStamperApp:
             # Archiv bereinigen (> 7 Tage)
             self.cleanup_archive(archive_path)
 
-            # Als gestempelt markieren
-            
+            archive_pdf_path = os.path.join(archive_path, os.path.basename(original_pdf_path))
+            self.db_save_entry(pdf_filename, archive_pdf_path)
 
             self.filename_label.config(text=f"Gespeichert: {out_pdf_name}", fg=self.C_PRIMARY)
             self.close_pdf()
@@ -1179,10 +1265,315 @@ class PDFStamperApp:
         try:
             os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
             self.pdf_document.save(out_path)
+            self.db_save_entry(pdf_filename, self.current_pdf)
             self.filename_label.config(text=f"Gespeichert: {os.path.basename(out_path)}", fg=self.C_PRIMARY)
             self.close_pdf()
         except Exception as e:
             self._msgbox("Fehler", f"Speichern fehlgeschlagen:\n{str(e)}", kind="error")
+
+    # ── Datenbank ────────────────────────────────────────────────────────────
+
+    def init_db(self):
+        db = self.config.get("db_path", "")
+        if not db:
+            db = str(Path(self.app_path) / "stempel_db.sqlite")
+            self.config["db_path"] = db
+        try:
+            os.makedirs(os.path.dirname(db) or ".", exist_ok=True)
+            con = sqlite3.connect(db)
+            con.execute("""
+                CREATE TABLE IF NOT EXISTS stamp_records (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    save_date     TEXT NOT NULL,
+                    orig_filename TEXT NOT NULL,
+                    orig_path     TEXT,
+                    bauteil       TEXT,
+                    mblatt        TEXT,
+                    zustand       TEXT,
+                    zeitstempel   TEXT,
+                    placements    TEXT
+                )
+            """)
+            con.commit()
+            con.close()
+        except Exception as e:
+            self._msgbox("Datenbank-Fehler", f"DB konnte nicht initialisiert werden:\n{e}", kind="error")
+
+    def parse_filename_parts(self, filename):
+        """Extrahiert Bauteil, M-Blatt, Zustand und Zeitstempel aus dem Dateinamen.
+        Erwartet Format: {bauteil};{mblatt};{zustand}_{zeitstempel}.ext"""
+        name = os.path.splitext(filename)[0]
+        parts = name.split(';')
+        bauteil = parts[0].strip() if len(parts) >= 1 else ''
+        mblatt  = parts[1].strip() if len(parts) >= 2 else ''
+        zustand_ts = parts[2].strip() if len(parts) >= 3 else ''
+
+        ts = self.extract_timestamp(zustand_ts)
+        if ts:
+            m = re.search(r'\d{8}_\d{6}|\d{14}', zustand_ts)
+            zustand = zustand_ts[:m.start()].rstrip('_') if m else zustand_ts
+        else:
+            zustand = zustand_ts
+
+        return bauteil, mblatt, zustand, ts
+
+    def db_save_entry(self, orig_filename, orig_path):
+        db = self.config.get("db_path", "")
+        if not db:
+            return
+        bauteil, mblatt, zustand, ts = self.parse_filename_parts(orig_filename)
+        placements = []
+        for page_num, stamp_path, stamp_bytes, x0, y0, x1, y1 in self.stamp_placements:
+            placements.append({
+                "page":       page_num,
+                "stamp_name": os.path.basename(stamp_path),
+                "stamp_b64":  base64.b64encode(stamp_bytes).decode(),
+                "x0": x0, "y0": y0, "x1": x1, "y1": y1
+            })
+        try:
+            con = sqlite3.connect(db)
+            con.execute(
+                "INSERT INTO stamp_records "
+                "(save_date,orig_filename,orig_path,bauteil,mblatt,zustand,zeitstempel,placements) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (datetime.now().isoformat(timespec='seconds'),
+                 orig_filename, orig_path, bauteil, mblatt, zustand, ts,
+                 json.dumps(placements, ensure_ascii=False))
+            )
+            con.commit()
+            con.close()
+        except Exception as e:
+            self._msgbox("Datenbank-Fehler", f"Eintrag konnte nicht gespeichert werden:\n{e}", kind="error")
+
+    def reconstruct_from_db(self, record, dlg=None):
+        """Öffnet das Archiv-Original, stempelt es neu und zeigt es im Canvas an."""
+        orig_path  = record["orig_path"]
+        placements = json.loads(record["placements"] or "[]")
+
+        if not orig_path or not os.path.exists(orig_path):
+            self._msgbox("Fehler",
+                f"Original-Datei nicht gefunden:\n{orig_path}\n\nDas Archiv enthält die Datei nicht mehr.",
+                kind="error")
+            return
+
+        try:
+            doc = fitz.open(orig_path)
+            for p in placements:
+                page = doc[p["page"]]
+                img_bytes = base64.b64decode(p["stamp_b64"])
+                rect = fitz.Rect(p["x0"], p["y0"], p["x1"], p["y1"])
+                page.insert_image(rect, stream=img_bytes)
+        except Exception as e:
+            self._msgbox("Fehler", f"Rekonstruktion fehlgeschlagen:\n{e}", kind="error")
+            return
+
+        # Aktuell geöffnete PDF schließen und rekonstruierte anzeigen
+        if self.pdf_document:
+            self.pdf_document.close()
+        self.pdf_document     = doc
+        self.current_pdf      = orig_path
+        self.current_page     = 0
+        self.stamped_pages    = set(range(len(doc)))
+        self.stamp_placements = []
+        self.is_reconstruction = True
+        self.zoom = 1.0
+        self.zoom_label.config(text="100%")
+        self.filename_label.config(
+            text=f"[Rekonstruktion] {record['orig_filename']}", fg=self.C_PRIMARY
+        )
+        self.display_all_pages()
+
+        if dlg:
+            dlg.destroy()
+
+    def show_db_browser(self):
+        db = self.config.get("db_path", "")
+        if not db or not os.path.exists(db):
+            self._msgbox("Protokoll-Archiv", "Noch keine Datenbank vorhanden.\nBitte zuerst eine PDF stempeln und speichern.", kind="warning")
+            return
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Protokoll-Archiv")
+        dlg.configure(bg=self.C_BG)
+        dlg.resizable(True, True)
+        w, h = self.s(900), self.s(560)
+        self.root.update_idletasks()
+        rx = self.root.winfo_rootx() + self.root.winfo_width()  // 2 - w // 2
+        ry = self.root.winfo_rooty() + self.root.winfo_height() // 2 - h // 2
+        dlg.geometry(f"{w}x{h}+{rx}+{ry}")
+        dlg.minsize(self.s(600), self.s(350))
+
+        # ── Filterzeile ──────────────────────────────────────────────────────
+        fbar = tk.Frame(dlg, bg=self.C_BG, padx=self.s(10), pady=self.s(8))
+        fbar.pack(fill=tk.X)
+
+        def _lbl(text):
+            return tk.Label(fbar, text=text, bg=self.C_BG, fg=self.C_HINT, font=self.F_SMALL)
+
+        def _entry(width):
+            return tk.Entry(fbar, width=width, bg=self.C_WHITE, fg=self.C_TEXT,
+                            font=self.F_SMALL, relief=tk.FLAT, insertbackground=self.C_TEXT,
+                            highlightthickness=1, highlightbackground=self.C_BORDER,
+                            highlightcolor=self.C_PRIMARY)
+
+        # RIGHT-Elemente zuerst packen (reservieren Platz bevor LEFT-Items den Rest füllen)
+        f_bauteil = _entry(18)
+        f_mblatt  = _entry(18)
+        sort_var  = tk.StringVar(value="desc")
+
+        self._btn(fbar, "Zurücksetzen", command=lambda: (
+            f_bauteil.delete(0, tk.END), f_mblatt.delete(0, tk.END), load_records()
+        ), style="secondary").pack(side=tk.RIGHT, padx=(0, self.s(4)))
+        tk.Frame(fbar, bg=self.C_BORDER, width=1).pack(side=tk.RIGHT, fill=tk.Y,
+                                                        padx=self.s(6), pady=self.s(4))
+        self._btn(fbar, "Suchen", command=lambda: load_records(),
+                  style="primary_small").pack(side=tk.RIGHT, padx=(0, self.s(6)))
+        tk.Frame(fbar, bg=self.C_BORDER, width=1).pack(side=tk.RIGHT, fill=tk.Y,
+                                                        padx=self.s(6), pady=self.s(4))
+        for val, sym in (("asc", " ↑ "), ("desc", " ↓ ")):
+            tk.Radiobutton(fbar, text=sym, variable=sort_var, value=val,
+                           bg=self.C_BG, fg=self.C_TEXT, font=self.F_SMALL,
+                           activebackground=self.C_SURFACE, activeforeground=self.C_PRIMARY,
+                           selectcolor=self.C_WHITE, cursor="hand2", indicatoron=True,
+                           command=lambda: load_records()).pack(side=tk.RIGHT)
+        _lbl("Datum:").pack(side=tk.RIGHT)
+
+        # Filter-Felder von links
+        _lbl("Bauteil:").pack(side=tk.LEFT)
+        f_bauteil.pack(side=tk.LEFT, padx=(self.s(4), self.s(10)), ipady=self.s(3))
+
+        _lbl("M-Blatt:").pack(side=tk.LEFT)
+        f_mblatt.pack(side=tk.LEFT, padx=(self.s(4), self.s(10)), ipady=self.s(3))
+
+        tk.Frame(dlg, bg=self.C_BORDER, height=1).pack(fill=tk.X)
+
+        # ── Treeview ─────────────────────────────────────────────────────────
+        cols = ("id", "save_date", "bauteil", "mblatt", "zustand", "zeitstempel", "orig_filename")
+        col_labels = {"id": "Nr.", "save_date": "Gespeichert", "bauteil": "Bauteil",
+                      "mblatt": "M-Blatt", "zustand": "Zustand",
+                      "zeitstempel": "Zeitstempel", "orig_filename": "Originaldatei"}
+        col_widths = {"id": 40, "save_date": 140, "bauteil": 140, "mblatt": 140,
+                      "zustand": 100, "zeitstempel": 120, "orig_filename": 200}
+
+        tree_frame = tk.Frame(dlg, bg=self.C_BG)
+        tree_frame.pack(fill=tk.BOTH, expand=True, padx=self.s(10), pady=self.s(6))
+
+        tv_style = ttk.Style(dlg)
+        tv_style.theme_use("default")
+        tv_style.configure("DB.Treeview",
+                           background=self.C_WHITE, fieldbackground=self.C_WHITE,
+                           foreground=self.C_TEXT, rowheight=self.s(26),
+                           font=self.F_SMALL, borderwidth=0, relief="flat")
+        tv_style.configure("DB.Treeview.Heading",
+                           background=self.C_SURFACE, foreground=self.C_TEXT,
+                           font=self.F_BTN_SEC, relief="flat", borderwidth=0,
+                           padding=(self.s(6), self.s(5)))
+        tv_style.map("DB.Treeview",
+                     background=[("selected", self.C_PRIMARY)],
+                     foreground=[("selected", self.C_WHITE)])
+        tv_style.map("DB.Treeview.Heading",
+                     background=[("active", self.C_BORDER)],
+                     foreground=[("active", self.C_TEXT)])
+
+        tv = ttk.Treeview(tree_frame, columns=cols, show="headings",
+                          selectmode="browse", style="DB.Treeview")
+        vsb = ttk.Scrollbar(tree_frame, orient="vertical",   command=tv.yview)
+        hsb = ttk.Scrollbar(tree_frame, orient="horizontal", command=tv.xview)
+        tv.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        hsb.pack(side=tk.BOTTOM, fill=tk.X)
+        vsb.pack(side=tk.RIGHT,  fill=tk.Y)
+        tv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        for c in cols:
+            tv.heading(c, text=col_labels[c], command=lambda _c=c: sort_by_col(_c))
+            tv.column(c, width=self.s(col_widths[c]), minwidth=self.s(40),
+                      stretch=(c == "orig_filename"))
+        tv.column("id", stretch=False)
+
+        # ── Aktionsleiste ────────────────────────────────────────────────────
+        tk.Frame(dlg, bg=self.C_BORDER, height=1).pack(fill=tk.X)
+        abar = tk.Frame(dlg, bg=self.C_BG, padx=self.s(10), pady=self.s(8))
+        abar.pack(fill=tk.X)
+        self._btn(abar, "PDF rekonstruieren", command=lambda: on_reconstruct(),
+                  style="primary").pack(side=tk.LEFT)
+        tk.Label(abar, textvariable=(status_var := tk.StringVar()),
+                 bg=self.C_BG, fg=self.C_HINT, font=self.F_SMALL).pack(side=tk.LEFT, padx=self.s(10))
+
+        # ── Daten laden ──────────────────────────────────────────────────────
+        _sort_col = [None]
+        _sort_asc = [False]
+
+        def sort_by_col(col):
+            if _sort_col[0] == col:
+                _sort_asc[0] = not _sort_asc[0]
+            else:
+                _sort_col[0] = col
+                _sort_asc[0] = True
+            load_records()
+
+        def load_records():
+            for row in tv.get_children():
+                tv.delete(row)
+
+            where, params = [], []
+            if f_bauteil.get().strip():
+                where.append("bauteil LIKE ?")
+                params.append(f"%{f_bauteil.get().strip()}%")
+            if f_mblatt.get().strip():
+                where.append("mblatt LIKE ?")
+                params.append(f"%{f_mblatt.get().strip()}%")
+
+            order_col = _sort_col[0] if _sort_col[0] else "save_date"
+            order_dir = "ASC" if _sort_asc[0] else ("ASC" if sort_var.get() == "asc" else "DESC")
+            sql = f"SELECT id,save_date,bauteil,mblatt,zustand,zeitstempel,orig_filename,orig_path,placements FROM stamp_records"
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += f" ORDER BY {order_col} {order_dir}"
+
+            try:
+                con = sqlite3.connect(db)
+                rows = con.execute(sql, params).fetchall()
+                con.close()
+            except Exception as e:
+                status_var.set(f"Fehler: {e}")
+                return
+
+            for r in rows:
+                ts = r[5] or ""
+                if len(ts) == 14:
+                    ts = f"{ts[:4]}-{ts[4:6]}-{ts[6:8]} {ts[8:10]}:{ts[10:12]}:{ts[12:14]}"
+                tv.insert("", tk.END, iid=str(r[0]),
+                          values=(r[0], r[1], r[2] or "", r[3] or "",
+                                  r[4] or "", ts, r[6] or ""))
+            status_var.set(f"{len(rows)} Einträge")
+
+        def on_reconstruct():
+            sel = tv.selection()
+            if not sel:
+                self._msgbox("Auswahl fehlt", "Bitte einen Eintrag auswählen.", kind="warning")
+                return
+            record_id = int(sel[0])
+            try:
+                con = sqlite3.connect(db)
+                row = con.execute(
+                    "SELECT id,orig_filename,orig_path,placements FROM stamp_records WHERE id=?",
+                    (record_id,)
+                ).fetchone()
+                con.close()
+            except Exception as e:
+                self._msgbox("Fehler", str(e), kind="error")
+                return
+            if not row:
+                return
+            self.reconstruct_from_db({
+                "orig_filename": row[1],
+                "orig_path":     row[2],
+                "placements":    row[3]
+            }, dlg=dlg)
+
+        f_bauteil.bind("<Return>", lambda _: load_records())
+        f_mblatt.bind("<Return>",  lambda _: load_records())
+        load_records()
 
     def show_settings(self):
         old_open_path = self.config.get("open_path", "")
@@ -1241,7 +1632,7 @@ class PDFStamperApp:
         # ── Pfade ────────────────────────────────────────────────────────────
         paths = {k: [self.config.get(k, "")]
                  for k in ["open_path", "save_path", "dfq_path",
-                            "dfq_out", "stabi_path", "oqis_ein_path"]}
+                            "dfq_out", "stabi_path", "oqis_ein_path", "db_path"]}
         dfq_same_var = tk.BooleanVar(value=self.config.get("dfq_same_as_open", True))
 
         pfade_outer = sections["Pfade"]
@@ -1297,7 +1688,7 @@ class PDFStamperApp:
             lbl.bind("<Leave>", _hide)
             return lbl
 
-        def _path_row(parent, label, key, tooltip=None):
+        def _path_row(parent, label, key, tooltip=None, file_mode=False):
             hdr = tk.Frame(parent, bg=self.C_BG)
             hdr.pack(fill=tk.X, pady=(self.s(8), 2))
             tk.Label(hdr, text=label, font=self.F_BODY,
@@ -1318,12 +1709,20 @@ class PDFStamperApp:
             lbl.pack(fill=tk.X)
 
             def choose(k=key, l=lbl):
-                pp = filedialog.askdirectory(title=f"{label} wählen")
+                if file_mode:
+                    pp = filedialog.asksaveasfilename(
+                        title=f"{label} wählen",
+                        defaultextension=".sqlite",
+                        filetypes=[("SQLite Datenbank", "*.sqlite"), ("Alle Dateien", "*.*")]
+                    )
+                else:
+                    pp = filedialog.askdirectory(title=f"{label} wählen")
                 if pp:
                     paths[k][0] = pp
                     l.config(text=pp, fg=self.C_TEXT)
 
-            self._btn(row, "Ordner wählen", command=choose,
+            btn_label = "Datei wählen" if file_mode else "Ordner wählen"
+            self._btn(row, btn_label, command=choose,
                       style="secondary").pack(side=tk.LEFT, padx=(self.s(8), 0))
             return lbl
 
@@ -1337,6 +1736,12 @@ class PDFStamperApp:
                   tooltip="Zielordner für PDFs von Programmen aus der O-Qis-Programmliste. Diese werden bei 'Scan Now' automatisch hierher verschoben.")
         _path_row(p, "O-Qis Eingangsordner", "oqis_ein_path",
                   tooltip="Zielordner für DFQ-Dateien von Programmen aus der O-Qis-Programmliste.")
+
+        tk.Frame(p, bg=self.C_BORDER, height=1).pack(fill=tk.X, pady=(self.s(14), self.s(6)))
+        self._section_label(p, "Protokoll-Archiv").pack(fill=tk.X, pady=(0, self.s(4)))
+        _path_row(p, "Datenbank-Datei", "db_path",
+                  tooltip="Pfad zur SQLite-Datenbank für das Protokoll-Archiv (Stempel, Positionen, Metadaten).",
+                  file_mode=True)
 
         tk.Frame(p, bg=self.C_BORDER, height=1).pack(fill=tk.X, pady=(self.s(14), self.s(6)))
         dfq_hdr = tk.Frame(p, bg=self.C_BG)
@@ -1607,6 +2012,7 @@ class PDFStamperApp:
             self.config["dfq_out"]       = paths["dfq_out"][0]
             self.config["stabi_path"]    = paths["stabi_path"][0]
             self.config["oqis_ein_path"] = paths["oqis_ein_path"][0]
+            self.config["db_path"]       = paths["db_path"][0]
             use_same = dfq_same_var.get()
             self.config["dfq_same_as_open"] = use_same
             self.config["dfq_path"] = (paths["open_path"][0] if use_same
@@ -1655,6 +2061,144 @@ class PDFStamperApp:
 
         show_section("Pfade")
 
+    def print_current_pdf(self):
+        """Zeigt Druckerauswahl und druckt die aktuelle PDF direkt über Windows GDI."""
+        if not self.pdf_document:
+            self._msgbox("Drucken", "Keine PDF geöffnet.", kind="warning")
+            return
+        try:
+            import win32print
+            import win32ui
+            import win32con
+            from PIL import ImageWin
+        except ImportError:
+            self._msgbox("Paket fehlt",
+                "Direktes Drucken benötigt pywin32.\n\nInstallation:\n  pip install pywin32",
+                kind="error")
+            return
+
+        # Verfügbare Drucker laden
+        try:
+            printers = [p[2] for p in win32print.EnumPrinters(
+                win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS, None, 1
+            )]
+        except Exception:
+            try:
+                printers = [p[2] for p in win32print.EnumPrinters(
+                    win32print.PRINTER_ENUM_LOCAL, None, 1
+                )]
+            except Exception as e:
+                self._msgbox("Druckfehler", f"Drucker konnten nicht geladen werden:\n{e}", kind="error")
+                return
+        try:
+            default_printer = win32print.GetDefaultPrinter()
+        except Exception:
+            default_printer = printers[0] if printers else ""
+
+        if not printers:
+            self._msgbox("Drucken", "Kein Drucker gefunden.", kind="warning")
+            return
+
+        # ── Druckerauswahl-Dialog ─────────────────────────────────────────
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Drucken")
+        dlg.configure(bg=self.C_BG)
+        dlg.resizable(False, False)
+        dlg.grab_set()
+
+        tk.Label(dlg, text="Drucker wählen", font=self.F_HEADING,
+                 bg=self.C_BG, fg=self.C_TEXT).pack(anchor="w", padx=self.s(16), pady=(self.s(14), self.s(6)))
+
+        lb_frame = tk.Frame(dlg, bg=self.C_BORDER, highlightthickness=1,
+                            highlightbackground=self.C_BORDER)
+        lb_frame.pack(fill=tk.X, padx=self.s(16), pady=(0, self.s(8)))
+        lb = tk.Listbox(lb_frame, font=self.F_SMALL, bg=self.C_WHITE, fg=self.C_TEXT,
+                        selectbackground=self.C_PRIMARY, selectforeground=self.C_WHITE,
+                        relief=tk.FLAT, highlightthickness=0, activestyle="none",
+                        borderwidth=0, height=min(len(printers), 6), width=self.s(42))
+        sb = tk.Scrollbar(lb_frame, command=lb.yview)
+        lb.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        lb.pack(fill=tk.X)
+
+        default_idx = 0
+        for i, name in enumerate(printers):
+            lb.insert(tk.END, name)
+            if name == default_printer:
+                default_idx = i
+        lb.selection_set(default_idx)
+        lb.see(default_idx)
+
+        tk.Frame(dlg, bg=self.C_BORDER, height=1).pack(fill=tk.X, padx=self.s(16))
+
+        copies_row = tk.Frame(dlg, bg=self.C_BG)
+        copies_row.pack(fill=tk.X, padx=self.s(16), pady=self.s(10))
+        tk.Label(copies_row, text="Exemplare:", font=self.F_SMALL,
+                 bg=self.C_BG, fg=self.C_TEXT).pack(side=tk.LEFT)
+        copies_var = tk.IntVar(value=1)
+        tk.Spinbox(copies_row, from_=1, to=99, width=4, textvariable=copies_var,
+                   font=self.F_SMALL, bg=self.C_WHITE, fg=self.C_TEXT,
+                   buttonbackground=self.C_SURFACE, relief=tk.FLAT,
+                   highlightthickness=1, highlightbackground=self.C_BORDER,
+                   highlightcolor=self.C_PRIMARY
+                   ).pack(side=tk.LEFT, padx=(self.s(6), 0), ipady=self.s(3))
+
+        tk.Frame(dlg, bg=self.C_BORDER, height=1).pack(fill=tk.X, padx=self.s(16))
+
+        btn_row = tk.Frame(dlg, bg=self.C_BG)
+        btn_row.pack(fill=tk.X, padx=self.s(16), pady=self.s(12))
+
+        def do_print():
+            sel = lb.curselection()
+            if not sel:
+                return
+            printer_name = printers[sel[0]]
+            copies       = max(1, copies_var.get())
+            dlg.destroy()
+            self._gdi_print(printer_name, copies, win32ui, win32con, ImageWin)
+
+        self._btn(btn_row, "Drucken",   command=do_print,
+                  style="primary").pack(side=tk.RIGHT)
+        self._btn(btn_row, "Abbrechen", command=dlg.destroy,
+                  style="secondary").pack(side=tk.RIGHT, padx=(0, self.s(6)))
+
+        dlg.update_idletasks()
+        rx = self.root.winfo_rootx() + self.root.winfo_width()  // 2 - dlg.winfo_width()  // 2
+        ry = self.root.winfo_rooty() + self.root.winfo_height() // 2 - dlg.winfo_height() // 2
+        dlg.geometry(f"+{rx}+{ry}")
+
+    def _gdi_print(self, printer_name, copies, win32ui, win32con, ImageWin):
+        """Rendert jede Seite mit fitz und schickt sie direkt an den Drucker-DC."""
+        try:
+            hDC = win32ui.CreateDC()
+            hDC.CreatePrinterDC(printer_name)
+        except Exception as e:
+            self._msgbox("Druckfehler", f"Drucker konnte nicht geöffnet werden:\n{e}", kind="error")
+            return
+
+        printer_w = hDC.GetDeviceCaps(win32con.HORZRES)
+        printer_h = hDC.GetDeviceCaps(win32con.VERTRES)
+        dpi       = hDC.GetDeviceCaps(win32con.LOGPIXELSX)
+        zoom      = dpi / 72.0
+        mat       = fitz.Matrix(zoom, zoom)
+        n_pages   = len(self.pdf_document)
+
+        try:
+            for copy in range(copies):
+                hDC.StartDoc(f"PDF Stempel Tool – {os.path.basename(self.current_pdf or 'Dokument')}")
+                for page_num in range(n_pages):
+                    pix = self.pdf_document[page_num].get_pixmap(matrix=mat)
+                    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                    hDC.StartPage()
+                    dib = ImageWin.Dib(img)
+                    dib.draw(hDC.GetHandleOutput(), (0, 0, printer_w, printer_h))
+                    hDC.EndPage()
+                hDC.EndDoc()
+        except Exception as e:
+            self._msgbox("Druckfehler", f"Drucken fehlgeschlagen:\n{e}", kind="error")
+        finally:
+            hDC.DeleteDC()
+
     def close_pdf(self):
         """Schließt die aktuell geöffnete PDF und leert den Canvas"""
         if self.pdf_document:
@@ -1666,6 +2210,8 @@ class PDFStamperApp:
         self.page_positions = []
         self.page_photo_refs = []
         self.stamped_pages = set()
+        self.stamp_placements = []
+        self.is_reconstruction = False
         self.pdf_canvas.delete("all")
         self.page_label.config(text="–")
         self.root.after(3000, lambda: self.filename_label.config(text="Keine Datei geöffnet", fg=self.C_HINT))
