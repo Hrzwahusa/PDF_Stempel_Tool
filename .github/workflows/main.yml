@@ -29,4 +29,4 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: Windows7-Executable
-        path: dist/*.*
+        path: dist/**
