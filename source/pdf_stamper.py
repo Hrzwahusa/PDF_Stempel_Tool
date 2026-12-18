@@ -786,7 +786,8 @@ class PDFStamperApp:
                                     all_pdf_files.append((rel_path, mtime, full_path))
                                 elif cls == "unknown":
                                     pending_programs.add(self.program_key(file))
-                                elif move_sonstige:
+                                elif cls == "gear4zf" or move_sonstige:
+                                    # Gear4ZF-Programme werden immer nach Eingang_Sonstige verschoben
                                     os.makedirs(sonstige_path, exist_ok=True)
                                     dfq = self.find_dfq_by_timestamp(file)
                                     shutil.move(full_path, os.path.join(sonstige_path, file))
@@ -825,8 +826,11 @@ class PDFStamperApp:
         return ";".join(parts)
 
     def _classify_pdf(self, filename):
-        """'stamp' = in Liste anzeigen, 'ignore' = nicht anzeigen, 'unknown' = Lernmodus muss fragen"""
+        """'stamp' = in Liste anzeigen, 'gear4zf' = nicht anzeigen und nach Eingang_Sonstige,
+        'ignore' = nicht anzeigen, 'unknown' = Lernmodus muss fragen"""
         m = self.matches_programm_list
+        if m(filename, "gear4zf_list", empty_result=False):
+            return "gear4zf"
         if not self.config.get("learn_mode", False):
             if m(filename) or m(filename, "oqis_stamp_list", empty_result=False):
                 return "stamp"
@@ -835,8 +839,6 @@ class PDFStamperApp:
         if m(filename, "programm_list", empty_result=False) or \
            m(filename, "oqis_stamp_list", empty_result=False):
             return "stamp"
-        if m(filename, "gear4zf_list", empty_result=False):
-            return "ignore"
         if self.program_key(filename) is None:
             return "ignore"
         if self.program_key(filename) in getattr(self, "_learn_skipped", set()):
@@ -876,13 +878,16 @@ class PDFStamperApp:
         for key in keys:
             answer = self._choice_dialog(
                 "Neues Programm",
-                f"Neues Programm gefunden:\n\n{key}\n\nMit welchem Tool soll dieses Programm ausgewertet werden?",
-                [("Stempeltool", "stempel", "primary"), ("Gear4ZF", "gear4zf", "secondary")])
+                f"Neues Programm gefunden:\n\n{key}\n\nWie soll dieses Programm ausgewertet werden?",
+                [("Stempeltool", "stempel", "primary"), ("Gear4ZF", "gear4zf", "secondary"),
+                 ("Stabilitätsprüfung", "stabi", "secondary")])
             if answer is None:
                 self._learn_skipped.add(key)   # bis zum Neustart nicht erneut fragen
                 continue
             if answer == "gear4zf":
                 target = "gear4zf_list"
+            elif answer == "stabi":
+                target = "oqisprogramm_list"   # PDF → Stabi-Ordner, DFQ → O-Qis (ohne Stempeln)
             else:
                 eiqmi = self._choice_dialog(
                     "Ablage",
@@ -2005,8 +2010,8 @@ class PDFStamperApp:
         _prog_editor(prog_c, "oqisprogramm_list", "Stabilitätsprüfung",
                      tooltip="PDFs dieser Programme werden bei 'Scan Now' automatisch ohne Stempel-Vorgang verschoben: PDF → Stabilitätsprüfung-Ordner, DFQ → O-Qis-Eingangsordner.") 
         tk.Frame(prog_c, bg=self.C_BORDER, height=1).pack(fill=tk.X, pady=self.s(16))
-        _prog_editor(prog_c, "gear4zf_list", "Programme mit Gear4ZF (ignoriert)",
-                     tooltip="Diese Programme werden mit Gear4ZF ausgewertet und hier nicht angezeigt. Wird vom Lernmodus befüllt.")
+        _prog_editor(prog_c, "gear4zf_list", "Programme mit Gear4ZF",
+                     tooltip="Diese Programme werden mit Gear4ZF ausgewertet. Ihre PDFs (und DFQs) werden hier nicht angezeigt, sondern in den Unterordner 'Eingang_Sonstige' des Öffnungspfads verschoben. Wird vom Lernmodus befüllt.")
 
         # ── Optionen ─────────────────────────────────────────────────────────
         opt_f = tk.Frame(sections["Optionen"], bg=self.C_BG)
@@ -2069,7 +2074,7 @@ class PDFStamperApp:
             tooltip="Beim Scan-Now werden alle PDFs, die weder in der Stempel-Programmliste noch in der O-Qis-Programmliste stehen, zusammen mit ihrer DFQ in den Unterordner 'Eingang_Sonstige' im Öffnungspfad verschoben. Der Ordner wird automatisch angelegt.")
 
         _cb(opt_f, "Lernmodus: unbekannte Programme abfragen", learn_v,
-            hint="Nur Programme aus den Listen werden angezeigt. Bei einem neuen Programm wird gefragt: Stempeltool oder Gear4ZF, EiQMI oder nicht.",
+            hint="Nur Programme aus den Listen werden angezeigt. Bei einem neuen Programm wird gefragt: Stempeltool (EiQMI ja/nein), Gear4ZF oder Stabilitätsprüfung.",
             tooltip="Jede neue PDF wird mit den Programmlisten abgeglichen. Ist das Programm unbekannt, erscheint eine Abfrage und die Antwort wird in der passenden Liste gespeichert. Im Einfachen Stempel-Modus ohne Wirkung.")
 
         tk.Frame(opt_f, bg=self.C_BORDER, height=1).pack(fill=tk.X, pady=self.s(12))

@@ -24,7 +24,27 @@ if SET == "2":
         ("0002 555 555 (C)", "0002 555 555 (d)", "ZZ-EIQMI"),
         ("0002 666 666 (C)", "0002 666 666 (d)", "ZZ-OQIS"),
     ]
-BASE = datetime(2026, 6, 15, 8, 0, 0) if SET == "1" else datetime(2026, 6, 16, 9, 0, 0)
+if SET == "3":
+    # Wiederholung: Programme von Satz 1 UND 2 (gleiche Namen), nur neue Zeitstempel.
+    # Zum Prüfen, dass bekannte Programme NICHT erneut abgefragt werden.
+    PROGRAMME = [
+        ("0001 111 111 (A)", "0001 111 111 (b)", "LERN-GEAR4ZF"),
+        ("0001 222 222 (A)", "0001 222 222 (b)", "LERN-EIQMI"),
+        ("0001 333 333 (A)", "0001 333 333 (b)", "LERN-OQIS"),
+        ("0002 444 444 (C)", "0002 444 444 (d)", "ZZ-GEAR4ZF"),
+        ("0002 555 555 (C)", "0002 555 555 (d)", "ZZ-EIQMI"),
+        ("0002 666 666 (C)", "0002 666 666 (d)", "ZZ-OQIS"),
+    ]
+if SET == "4":
+    # Neue Namen, alle vier Antworten: Gear4ZF, Stempeltool+EiQMI, Stempeltool ohne EiQMI, Stabilitätsprüfung
+    PROGRAMME = [
+        ("0003 777 777 (E)", "0003 777 777 (f)", "NEU-GEAR4ZF"),
+        ("0003 888 888 (E)", "0003 888 888 (f)", "NEU-EIQMI"),
+        ("0003 999 999 (E)", "0003 999 999 (f)", "NEU-OQIS"),
+        ("0003 123 456 (E)", "0003 123 456 (f)", "NEU-STABI"),
+    ]
+BASE = {"1": datetime(2026, 6, 15, 8, 0, 0), "2": datetime(2026, 6, 16, 9, 0, 0),
+        "3": datetime(2026, 6, 17, 7, 0, 0), "4": datetime(2026, 6, 18, 7, 0, 0)}.get(SET, datetime(2026, 6, 19, 7, 0, 0))
 
 for i, (p1, p2, p3) in enumerate(PROGRAMME):
     for j in range(2):

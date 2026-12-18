@@ -45,7 +45,7 @@ Diese PDFs werden ganz normal gestempelt und im PDF Speicherpfad abgelegt. Die z
 
 ## Programme mit Gear4ZF  (Einstellungen → Programme)
 
-Programme, die mit Gear4ZF ausgewertet werden. Ihre PDFs werden im Tool nicht angezeigt. Format wie "Programme konfigurieren". Wird vom Lernmodus befüllt.
+Programme, die mit Gear4ZF ausgewertet werden. Ihre PDFs werden im Tool nicht angezeigt, sondern samt DFQ in den Unterordner "Eingang_Sonstige" des Öffnungspfads verschoben (unabhängig von der Option "Nicht zugeordnete Programme verschieben"). Format wie "Programme konfigurieren". Wird vom Lernmodus befüllt.
 
 ## PDF Stabilitätsprüfung Ordner festlegen (Einstellungen → Stabilitätsprüfung PDF Ordner festlegen)
 
@@ -59,12 +59,14 @@ Pfad zum normalen O-Qis Upload Ordner (standart C:\users\public\zff\O-Qis\O-Qis_
 
 Mit aktivem Lernmodus werden nur Programme angezeigt, die in einer der Listen stehen. Der Programmname wird aus dem Dateinamen gelesen (alles vor dem Zeitstempel). Taucht eine PDF eines neuen Programms auf, fragt das Tool einmalig nach:
 
-1. Auswertung mit **Stempeltool** oder **Gear4ZF**?
+1. Auswertung mit **Stempeltool**, **Gear4ZF** oder **Stabilitätsprüfung**?
 2. Bei Stempeltool: Ablage im **EiQMI**?
 
 Die Antwort wird automatisch in die passende Liste eingetragen:
 
-Gear4ZF → Eintrag in "Programme mit Gear4ZF": die PDF wird nicht angezeigt.
+Gear4ZF → Eintrag in "Programme mit Gear4ZF": die PDF wird nicht angezeigt, sondern samt DFQ nach "Eingang_Sonstige" verschoben.
+
+Stabilitätsprüfung → Eintrag in "Programme für O-Qis": die PDF wird ohne Stempeln in den Stabilitätsprüfung-Ordner verschoben, die DFQ in den O-Qis Eingang.
 
 Stempeltool + EiQMI → Eintrag in "Programme zum Stempeln": normaler Ablauf.
 
