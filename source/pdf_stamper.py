@@ -32,7 +32,7 @@ class PDFStamperApp:
         self.config = self.load_config()
         
         # Variablen
-        self.version = "1.4.0"
+        self.version = "1.5.0"
         self.current_pdf = None
         self.pdf_document = None
         self.current_page = 0
@@ -92,6 +92,9 @@ class PDFStamperApp:
             "auto_delete_time": 12,
             "auto_move_sonstige": False,
             "simple_stamp_mode": False,
+            "learn_mode": False,
+            "oqis_stamp_list": [],
+            "gear4zf_list": [],
             "db_path": str(Path(self.app_path) / "stempel_db.sqlite")
         }
         
@@ -742,6 +745,10 @@ class PDFStamperApp:
     
     def scan_folder_now(self):
         """Führt den Ordner-Scan sofort aus"""
+        if getattr(self, "_scanning", False):
+            return  # läuft bereits (z.B. Lernmodus-Dialog offen)
+        self._scanning = True
+        pending_programs = set()
         open_path     = self.config.get("open_path", "")
         oqis_ein_path = self.config.get("oqis_ein_path", "")
         stabi_path    = self.config.get("stabi_path", "")
@@ -771,14 +778,20 @@ class PDFStamperApp:
                                 if dfq_file:
                                     shutil.move(full_path, os.path.join(stabi_path, file))
                                     shutil.move(dfq_file, os.path.join(oqis_ein_path, os.path.basename(dfq_file)))
-                            elif self.config.get("simple_stamp_mode", False) or self.matches_programm_list(file):
+                            elif self.config.get("simple_stamp_mode", False):
                                 all_pdf_files.append((rel_path, mtime, full_path))
-                            elif move_sonstige:
-                                os.makedirs(sonstige_path, exist_ok=True)
-                                dfq = self.find_dfq_by_timestamp(file)
-                                shutil.move(full_path, os.path.join(sonstige_path, file))
-                                if dfq:
-                                    shutil.move(dfq, os.path.join(sonstige_path, os.path.basename(dfq)))
+                            else:
+                                cls = self._classify_pdf(file)
+                                if cls == "stamp":
+                                    all_pdf_files.append((rel_path, mtime, full_path))
+                                elif cls == "unknown":
+                                    pending_programs.add(self.program_key(file))
+                                elif move_sonstige:
+                                    os.makedirs(sonstige_path, exist_ok=True)
+                                    dfq = self.find_dfq_by_timestamp(file)
+                                    shutil.move(full_path, os.path.join(sonstige_path, file))
+                                    if dfq:
+                                        shutil.move(dfq, os.path.join(sonstige_path, os.path.basename(dfq)))
 
                 # Nach Änderungszeit sortieren (neueste zuerst)
                 all_pdf_files.sort(key=lambda x: x[1], reverse=True)
@@ -786,8 +799,108 @@ class PDFStamperApp:
                 self.watch_files = [f[0] for f in all_pdf_files]
                 self.update_file_list_display(all_pdf_files)
 
+                if pending_programs:
+                    self._learn_programs(sorted(pending_programs))
+
             except Exception as e:
                 pass  # Fehler ignorieren
+            finally:
+                self._scanning = False
+        else:
+            self._scanning = False
+
+    # ── Lernmodus ────────────────────────────────────────────────────────────
+
+    def program_key(self, filename):
+        """Programmname aus dem Dateinamen: alles vor dem Zeitstempel (Werkstück;Mblatt;Zustand).
+        Gibt None zurück, wenn kein Zeitstempel oder nicht genau 3 Teile gefunden werden."""
+        import re
+        m = re.search(r'_?(\d{8}_?\d{6})', filename)
+        if not m:
+            return None
+        key = filename[:m.start()].strip()
+        parts = [p.strip() for p in key.split(';')]
+        if len(parts) != 3 or any(p == "" for p in parts):
+            return None
+        return ";".join(parts)
+
+    def _classify_pdf(self, filename):
+        """'stamp' = in Liste anzeigen, 'ignore' = nicht anzeigen, 'unknown' = Lernmodus muss fragen"""
+        m = self.matches_programm_list
+        if not self.config.get("learn_mode", False):
+            if m(filename) or m(filename, "oqis_stamp_list", empty_result=False):
+                return "stamp"
+            return "ignore"
+        # Lernmodus: nur bekannte Programme anzeigen (leere Liste = nichts anzeigen)
+        if m(filename, "programm_list", empty_result=False) or \
+           m(filename, "oqis_stamp_list", empty_result=False):
+            return "stamp"
+        if m(filename, "gear4zf_list", empty_result=False):
+            return "ignore"
+        if self.program_key(filename) is None:
+            return "ignore"
+        if self.program_key(filename) in getattr(self, "_learn_skipped", set()):
+            return "ignore"
+        return "unknown"
+
+    def _choice_dialog(self, title, message, options):
+        """Dialog mit mehreren Buttons. options = [(label, wert, style)]. Gibt Wert oder None (Fenster geschlossen) zurück."""
+        result = [None]
+        dlg = self._dialog(title, width=480)
+        content = tk.Frame(dlg, bg=self.C_BG)
+        content.pack(fill=tk.BOTH, expand=True, padx=24, pady=(20, 8))
+        tk.Label(content, text="?", font=("Segoe UI", 20), bg=self.C_BG,
+                 fg=self.C_PRIMARY).pack(side=tk.LEFT, anchor="n", padx=(0, 14))
+        tk.Label(content, text=message, font=self.F_BODY, bg=self.C_BG, fg=self.C_TEXT,
+                 justify=tk.LEFT, wraplength=395).pack(side=tk.LEFT, fill=tk.X, expand=True, anchor="n")
+        tk.Frame(dlg, bg=self.C_BORDER, height=1).pack(fill=tk.X, pady=(8, 0))
+        btn_row = tk.Frame(dlg, bg=self.C_BG)
+        btn_row.pack(pady=10, padx=20, anchor="e")
+
+        def pick(v):
+            result[0] = v
+            dlg.destroy()
+
+        for label, value, style in reversed(options):
+            self._btn(btn_row, label, command=lambda v=value: pick(v),
+                      style=style).pack(side=tk.RIGHT, padx=(6, 0))
+        dlg.wait_window()
+        return result[0]
+
+    def _learn_programs(self, keys):
+        """Fragt für jedes unbekannte Programm nach, wie es ausgewertet wird, und merkt sich die Antwort."""
+        if not hasattr(self, "_learn_skipped"):
+            self._learn_skipped = set()
+        self._scanning = True   # Re-Entrance verhindern, solange Dialoge offen sind
+        changed = False
+        for key in keys:
+            answer = self._choice_dialog(
+                "Neues Programm",
+                f"Neues Programm gefunden:\n\n{key}\n\nMit welchem Tool soll dieses Programm ausgewertet werden?",
+                [("Stempeltool", "stempel", "primary"), ("Gear4ZF", "gear4zf", "secondary")])
+            if answer is None:
+                self._learn_skipped.add(key)   # bis zum Neustart nicht erneut fragen
+                continue
+            if answer == "gear4zf":
+                target = "gear4zf_list"
+            else:
+                eiqmi = self._choice_dialog(
+                    "Ablage",
+                    f"{key}\n\nWird dieses Programm im EiQMI abgelegt?",
+                    [("Ja", True, "primary"), ("Nein", False, "secondary")])
+                if eiqmi is None:
+                    self._learn_skipped.add(key)
+                    continue
+                target = "programm_list" if eiqmi else "oqis_stamp_list"
+            lst = self.config.setdefault(target, [])
+            if key not in lst:
+                lst.append(key)
+            changed = True
+        if changed:
+            self.save_config()
+        self._scanning = False
+        if changed:
+            self.root.after(100, self.scan_folder_now)
     
     def update_file_list(self):
         """Liste manuell aktualisieren (z.B. bei Checkbox-Änderung)"""
@@ -1182,13 +1295,16 @@ class PDFStamperApp:
 
         # Passende DFQ-Datei suchen
         pdf_filename = os.path.basename(self.current_pdf)
-        dfq_file, dfq_error = self.find_dfq_file(pdf_filename)
+        # Programme aus der Liste "Stempeln, DFQ nach O-QIS": DFQ geht in den O-QIS-Eingang
+        to_oqis = self.matches_programm_list(pdf_filename, "oqis_stamp_list", empty_result=False)
+        dfq_key = "oqis_stamp_list" if to_oqis else "programm_list"
+        dfq_file, dfq_error = self.find_dfq_file(pdf_filename, config_key=dfq_key)
         if not dfq_file:
             self._msgbox("DFQ-Datei nicht gefunden", dfq_error, kind="error")
             return
 
         save_path = self.config.get("save_path", "")
-        dfq_out = self.config.get("dfq_out", "")
+        dfq_out = self.config.get("oqis_ein_path", "") if to_oqis else self.config.get("dfq_out", "")
         open_path = os.path.normpath(self.config.get("open_path", ""))
         archive_path = os.path.join(open_path, "Archiv")
 
@@ -1205,6 +1321,7 @@ class PDFStamperApp:
         try:
             os.makedirs(save_path, exist_ok=True)
             os.makedirs(archive_path, exist_ok=True)
+            os.makedirs(dfq_out, exist_ok=True)
 
             # Gestempelte PDF in Ausgabeordner speichern
             self.pdf_document.save(out_pdf_path)
@@ -1879,11 +1996,17 @@ class PDFStamperApp:
             upd_nums()
             prog_editors[config_key] = (tw, err, upd_nums)
 
-        _prog_editor(prog_c, "programm_list", "Programme zum Stempeln",
+        _prog_editor(prog_c, "programm_list", "Programme zum Stempeln - Ausgang EiQMI",
                      tooltip="PDFs, deren Dateiname alle drei Teile (Werkstück;Mblatt;Zustand) enthält, werden in der Hauptliste angezeigt. Ist die Liste leer, werden alle PDFs im Öffnungsordner angezeigt.")
         tk.Frame(prog_c, bg=self.C_BORDER, height=1).pack(fill=tk.X, pady=self.s(16))
-        _prog_editor(prog_c, "oqisprogramm_list", "Programme für O-Qis",
-                     tooltip="PDFs dieser Programme werden bei 'Scan Now' automatisch ohne Stempel-Vorgang verschoben: PDF → Stabilitätsprüfung-Ordner, DFQ → O-Qis-Eingangsordner.")
+        _prog_editor(prog_c, "oqis_stamp_list", "Programme stempeln, DFQ nach O-Qis (nicht EiQMI)",
+                             tooltip="Diese PDFs werden normal gestempelt. Die DFQ-Datei wird beim Speichern in den O-Qis-Eingangsordner kopiert statt in den DFQ-Ausgang. Wird vom Lernmodus befüllt.")
+        tk.Frame(prog_c, bg=self.C_BORDER, height=1).pack(fill=tk.X, pady=self.s(16))
+        _prog_editor(prog_c, "oqisprogramm_list", "Stabilitätsprüfung",
+                     tooltip="PDFs dieser Programme werden bei 'Scan Now' automatisch ohne Stempel-Vorgang verschoben: PDF → Stabilitätsprüfung-Ordner, DFQ → O-Qis-Eingangsordner.") 
+        tk.Frame(prog_c, bg=self.C_BORDER, height=1).pack(fill=tk.X, pady=self.s(16))
+        _prog_editor(prog_c, "gear4zf_list", "Programme mit Gear4ZF (ignoriert)",
+                     tooltip="Diese Programme werden mit Gear4ZF ausgewertet und hier nicht angezeigt. Wird vom Lernmodus befüllt.")
 
         # ── Optionen ─────────────────────────────────────────────────────────
         opt_f = tk.Frame(sections["Optionen"], bg=self.C_BG)
@@ -1893,6 +2016,7 @@ class PDFStamperApp:
         auto_delete_v  = tk.BooleanVar(value=self.config.get("auto_delete",         False))
         move_sonstige_v= tk.BooleanVar(value=self.config.get("auto_move_sonstige",  False))
         simple_v       = tk.BooleanVar(value=self.config.get("simple_stamp_mode",   False))
+        learn_v        = tk.BooleanVar(value=self.config.get("learn_mode",          False))
 
         def _cb(parent, text, var, hint=None, command=None, tooltip=None):
             row = tk.Frame(parent, bg=self.C_BG)
@@ -1943,6 +2067,10 @@ class PDFStamperApp:
         _cb(opt_f, "Nicht zugeordnete Programme verschieben", move_sonstige_v,
             hint='PDFs und DFQs ohne Programmlisten-Eintrag landen im Unterordner "Eingang_Sonstige" des Öffnungspfads.',
             tooltip="Beim Scan-Now werden alle PDFs, die weder in der Stempel-Programmliste noch in der O-Qis-Programmliste stehen, zusammen mit ihrer DFQ in den Unterordner 'Eingang_Sonstige' im Öffnungspfad verschoben. Der Ordner wird automatisch angelegt.")
+
+        _cb(opt_f, "Lernmodus: unbekannte Programme abfragen", learn_v,
+            hint="Nur Programme aus den Listen werden angezeigt. Bei einem neuen Programm wird gefragt: Stempeltool oder Gear4ZF, EiQMI oder nicht.",
+            tooltip="Jede neue PDF wird mit den Programmlisten abgeglichen. Ist das Programm unbekannt, erscheint eine Abfrage und die Antwort wird in der passenden Liste gespeichert. Im Einfachen Stempel-Modus ohne Wirkung.")
 
         tk.Frame(opt_f, bg=self.C_BORDER, height=1).pack(fill=tk.X, pady=self.s(12))
         self._section_label(opt_f, "Modus").pack(fill=tk.X, pady=(0, self.s(4)))
@@ -2027,6 +2155,7 @@ class PDFStamperApp:
             self.config["auto_delete"]         = auto_delete_v.get()
             self.config["auto_move_sonstige"]  = move_sonstige_v.get()
             self.config["simple_stamp_mode"]   = simple_v.get()
+            self.config["learn_mode"]          = learn_v.get()
             if del_time is not None:
                 self.config["auto_delete_time"] = del_time
 

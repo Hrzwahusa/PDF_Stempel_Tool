@@ -29,13 +29,23 @@ Werkstück;Mblatt;Zustand
 z. B.  0001_300_049_C_V1;0001_300_049_F;H_4PLT_da_df_MdK
 ```
 
-Eine PDF erscheint in der Liste, wenn alle drei Teile im Dateinamen enthalten sind. Ist die Liste leer, werden alle PDFs im Öffnungsordner angezeigt.
+Eine PDF erscheint in der Liste, wenn alle drei Teile im Dateinamen enthalten sind. Ist die Liste leer, werden alle PDFs im Öffnungsordner angezeigt (außer im Lernmodus, dort werden nur bekannte Programme angezeigt).
 
-## Programme für O-Qis festlegen (Einstellungen → Programme für O-Qis festlegen)
+Mit dem Lernmodus (siehe unten) muss diese Liste nicht mehr von Hand gepflegt werden: Programme, die mit "Stempeltool" und "EiQMI" beantwortet werden, trägt das Tool hier automatisch ein.
+
+## Programme für Stabilitätsprüfung festlegen (Einstellungen → Programme für Stabilitätsprüfung festlegen)
 
 PDFs werden in Ordner zur Stabilitätsprüfung abgelegt und DFQ Dateien von diesen Programmen werden in den alten O-Qis_Eingang Ordner verschoben um den normalen O-Qis Uploadflow zu durchlaufen.
 z.B. Programme zur Stabilitätsprüfung
 Format gleich "Programme konfigurieren"
+
+## Programme stempeln, DFQ nach O-Qis  (Einstellungen → Programme)
+
+Diese PDFs werden ganz normal gestempelt und im PDF Speicherpfad abgelegt. Die zugehörige DFQ wird aber nicht in den DFQ Ausgang, sondern in den O-Qis Eingang Ordner kopiert (Programme, die nicht im EiQMI abgelegt werden). Format wie "Programme konfigurieren". Wird vom Lernmodus befüllt.
+
+## Programme mit Gear4ZF  (Einstellungen → Programme)
+
+Programme, die mit Gear4ZF ausgewertet werden. Ihre PDFs werden im Tool nicht angezeigt. Format wie "Programme konfigurieren". Wird vom Lernmodus befüllt.
 
 ## PDF Stabilitätsprüfung Ordner festlegen (Einstellungen → Stabilitätsprüfung PDF Ordner festlegen)
 
@@ -44,6 +54,25 @@ In diesem Ordner werden die PDFs aus der Liste Programme für O-Qis abgelegt
 ## O-Qis Eingang Ordner festlegen (Einstellungen → O-Qis-Eingang Pfad festlegen)
 
 Pfad zum normalen O-Qis Upload Ordner (standart C:\users\public\zff\O-Qis\O-Qis_Eingang)
+
+## Lernmodus  (Einstellungen → Optionen → Lernmodus)
+
+Mit aktivem Lernmodus werden nur Programme angezeigt, die in einer der Listen stehen. Der Programmname wird aus dem Dateinamen gelesen (alles vor dem Zeitstempel). Taucht eine PDF eines neuen Programms auf, fragt das Tool einmalig nach:
+
+1. Auswertung mit **Stempeltool** oder **Gear4ZF**?
+2. Bei Stempeltool: Ablage im **EiQMI**?
+
+Die Antwort wird automatisch in die passende Liste eingetragen:
+
+Gear4ZF → Eintrag in "Programme mit Gear4ZF": die PDF wird nicht angezeigt.
+
+Stempeltool + EiQMI → Eintrag in "Programme zum Stempeln": normaler Ablauf.
+
+Stempeltool, nicht EiQMI → Eintrag in "Programme stempeln, DFQ nach O-Qis": die PDF wird gestempelt, die DFQ geht in den O-Qis Eingang.
+
+Eine falsche Antwort kann in den Einstellungen unter "Programme" korrigiert werden: Eintrag aus der Liste löschen und in die richtige Liste eintragen.
+
+Programme, die bereits in einer Liste stehen, werden nicht erneut abgefragt. Wird die Abfrage mit dem Schließen-Kreuz abgebrochen, wird bis zum nächsten Programmstart nicht erneut gefragt. Im Einfachen Stempel-Modus hat der Lernmodus keine Wirkung.
 
 # Dateinamens-Format
 
@@ -71,7 +100,7 @@ oder
 1. PDF in der Liste links auswählen → sie öffnet sich im Viewer.
 2. Stempel oben links anklicken (iO, iT, niO ...) → Vorschau erscheint.
 3. Auf jede Seite der PDF klicken um den Stempel zu platzieren.
-4. "Speichern" drücken → DFQ wird gesucht, beide Dateien gespeichert, Originale archiviert.
+4. "Speichern" drücken → DFQ wird gesucht, beide Dateien gespeichert (DFQ bei Programmen der Liste "DFQ nach O-Qis" im O-Qis Eingang), Originale archiviert.
 
 # Einfacher Stempel-Modus  (Fallback)
 

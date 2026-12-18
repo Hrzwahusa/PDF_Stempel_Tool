@@ -1,6 +1,7 @@
 # Python 3.8 kompatible Versionen (für Windows 7 Build)
-# PyMuPDF 1.24+ benötigt Python 3.10+  → max. 1.23.x
+# PyMuPDF 1.24.11 ist die letzte Version mit Python-3.8-Wheel (cp38-abi3) → neueres MuPDF als 1.23.x
+# (1.25+ benötigt Python 3.9+)
 # Pillow 11.0+ benötigt Python 3.9+    → max. 10.4.0
-pymupdf<1.24.0
+pymupdf==1.24.11
 pillow<11.0.0
 pywin32
