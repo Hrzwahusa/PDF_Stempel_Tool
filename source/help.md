@@ -74,7 +74,21 @@ Stempeltool, nicht EiQMI → Eintrag in "Programme stempeln, DFQ nach O-Qis": di
 
 Eine falsche Antwort kann in den Einstellungen unter "Programme" korrigiert werden: Eintrag aus der Liste löschen und in die richtige Liste eintragen.
 
-Programme, die bereits in einer Liste stehen, werden nicht erneut abgefragt. Wird die Abfrage mit dem Schließen-Kreuz abgebrochen, wird bis zum nächsten Programmstart nicht erneut gefragt. Im Einfachen Stempel-Modus hat der Lernmodus keine Wirkung.
+Die Abfrage erscheint nicht von selbst, damit sie das Stempeln nicht unterbricht. Stattdessen wird unter der Dateiliste ein roter Button "neue Programme – jetzt zuordnen" eingeblendet. Erst ein Klick darauf startet die Abfragen. Das Schließen-Kreuz bricht ab, die übrigen Programme bleiben im Button erhalten.
+
+Programme, die bereits in einer Liste stehen, werden nicht erneut abgefragt. Im Einfachen Stempel-Modus hat der Lernmodus keine Wirkung.
+
+# Programme bearbeiten  (Einstellungen → Programme → Programme bearbeiten)
+
+Zeigt alle bekannten Programme aus den vier Listen. Mit dem Suchfeld wird gefiltert. Pro Programm kann der Typ (EiQMI, DFQ nach O-Qis, Stabilitätsprüfung, Gear4ZF) per Auswahlfeld geändert oder das Programm mit "✕" entfernt werden. Erst "Speichern" übernimmt die Änderungen. Die Textfelder der Listen in den Einstellungen werden danach neu geladen; ungespeicherte Änderungen darin gehen dabei verloren. Ein entferntes Programm wird im Lernmodus beim nächsten Auftreten erneut abgefragt.
+
+# Verlauf  (Menü → Verlauf)
+
+Listet, was das Tool zuletzt gemacht hat: Zuordnungen von Programmen, Verschiebungen nach Eingang_Sonstige oder in den Stabi-Ordner und gestempelte PDFs mit Zielordnern. Das Suchfeld filtert nach Dateiname, Aktion oder Ziel.
+
+# Aufräumen
+
+Der Ordner "Eingang_Sonstige" wird wie das Archiv automatisch bereinigt: Dateien, die älter als 7 Tage sind, werden gelöscht.
 
 # Dateinamens-Format
 

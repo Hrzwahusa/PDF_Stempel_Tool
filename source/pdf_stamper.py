@@ -344,6 +344,7 @@ class PDFStamperApp:
 
         menubar.add_command(label="Einstellungen",    command=self.show_settings)
         menubar.add_command(label="Protokoll-Archiv", command=self.show_db_browser)
+        menubar.add_command(label="Verlauf",          command=self.show_move_log)
         menubar.add_command(label="Drucken",          command=self.print_current_pdf)
 
         info_menu = _menu(menubar)
@@ -418,8 +419,14 @@ class PDFStamperApp:
         self.file_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.file_listbox.bind('<Double-Button-1>', self.open_from_list)
 
-        self._btn(left_frame, "Ausgewählte Datei öffnen",
-                  command=self.open_from_list, style="primary_small").pack(fill=tk.X, padx=8, pady=(0, 8))
+        self.open_btn = self._btn(left_frame, "Ausgewählte Datei öffnen",
+                  command=self.open_from_list, style="primary_small")
+        self.open_btn.pack(fill=tk.X, padx=8, pady=(0, 8))
+
+        # Hinweis-Banner (werden nur bei Bedarf eingeblendet)
+        self.learn_btn = self._btn(left_frame, "", command=self.open_learn_dialog, style="danger")
+        self._learn_banner_shown = False
+        self.pending_programs = []
 
         # ── Rechte Seite ────────────────────────────────────────────────────
         right_frame = tk.Frame(main_container, bg=self.C_BG,
@@ -778,6 +785,7 @@ class PDFStamperApp:
                                 if dfq_file:
                                     shutil.move(full_path, os.path.join(stabi_path, file))
                                     shutil.move(dfq_file, os.path.join(oqis_ein_path, os.path.basename(dfq_file)))
+                                    self.log_move(file, "Stabilitätsprüfung", f"PDF → {stabi_path}; DFQ → {oqis_ein_path}")
                             elif self.config.get("simple_stamp_mode", False):
                                 all_pdf_files.append((rel_path, mtime, full_path))
                             else:
@@ -793,6 +801,7 @@ class PDFStamperApp:
                                     shutil.move(full_path, os.path.join(sonstige_path, file))
                                     if dfq:
                                         shutil.move(dfq, os.path.join(sonstige_path, os.path.basename(dfq)))
+                                    self.log_move(file, "Gear4ZF" if cls == "gear4zf" else "Sonstige", sonstige_path)
 
                 # Nach Änderungszeit sortieren (neueste zuerst)
                 all_pdf_files.sort(key=lambda x: x[1], reverse=True)
@@ -800,8 +809,8 @@ class PDFStamperApp:
                 self.watch_files = [f[0] for f in all_pdf_files]
                 self.update_file_list_display(all_pdf_files)
 
-                if pending_programs:
-                    self._learn_programs(sorted(pending_programs))
+                self._update_banners(pending_programs)
+                self._housekeeping(sonstige_path)
 
             except Exception as e:
                 pass  # Fehler ignorieren
@@ -841,8 +850,6 @@ class PDFStamperApp:
             return "stamp"
         if self.program_key(filename) is None:
             return "ignore"
-        if self.program_key(filename) in getattr(self, "_learn_skipped", set()):
-            return "ignore"
         return "unknown"
 
     def _choice_dialog(self, title, message, options):
@@ -869,44 +876,250 @@ class PDFStamperApp:
         dlg.wait_window()
         return result[0]
 
+    PROGRAM_TYPES = [
+        ("programm_list",     "EiQMI – stempeln"),
+        ("oqis_stamp_list",   "Stempeln, DFQ nach O-Qis"),
+        ("oqisprogramm_list", "Stabilitätsprüfung"),
+        ("gear4zf_list",      "Gear4ZF"),
+    ]
+
+    def open_learn_dialog(self):
+        """Banner-Klick: unbekannte Programme nacheinander abfragen"""
+        if getattr(self, "_scanning", False) or not self.pending_programs:
+            return
+        self._learn_programs(list(self.pending_programs))
+
     def _learn_programs(self, keys):
-        """Fragt für jedes unbekannte Programm nach, wie es ausgewertet wird, und merkt sich die Antwort."""
-        if not hasattr(self, "_learn_skipped"):
-            self._learn_skipped = set()
+        """Fragt für jedes unbekannte Programm nach, wie es ausgewertet wird, und merkt sich die Antwort.
+        Schließen eines Dialogs bricht die Abfrage ab; die übrigen Programme bleiben im Banner."""
         self._scanning = True   # Re-Entrance verhindern, solange Dialoge offen sind
         changed = False
-        for key in keys:
-            answer = self._choice_dialog(
-                "Neues Programm",
-                f"Neues Programm gefunden:\n\n{key}\n\nWie soll dieses Programm ausgewertet werden?",
-                [("Stempeltool", "stempel", "primary"), ("Gear4ZF", "gear4zf", "secondary"),
-                 ("Stabilitätsprüfung", "stabi", "secondary")])
-            if answer is None:
-                self._learn_skipped.add(key)   # bis zum Neustart nicht erneut fragen
-                continue
-            if answer == "gear4zf":
-                target = "gear4zf_list"
-            elif answer == "stabi":
-                target = "oqisprogramm_list"   # PDF → Stabi-Ordner, DFQ → O-Qis (ohne Stempeln)
-            else:
-                eiqmi = self._choice_dialog(
-                    "Ablage",
-                    f"{key}\n\nWird dieses Programm im EiQMI abgelegt?",
-                    [("Ja", True, "primary"), ("Nein", False, "secondary")])
-                if eiqmi is None:
-                    self._learn_skipped.add(key)
-                    continue
-                target = "programm_list" if eiqmi else "oqis_stamp_list"
-            lst = self.config.setdefault(target, [])
-            if key not in lst:
-                lst.append(key)
-            changed = True
+        try:
+            for key in keys:
+                answer = self._choice_dialog(
+                    "Neues Programm",
+                    f"Neues Programm gefunden:\n\n{key}\n\nWie soll dieses Programm ausgewertet werden?",
+                    [("Stempeltool", "stempel", "primary"), ("Gear4ZF", "gear4zf", "secondary"),
+                     ("Stabilitätsprüfung", "stabi", "secondary")])
+                if answer is None:
+                    break
+                if answer == "gear4zf":
+                    target = "gear4zf_list"
+                elif answer == "stabi":
+                    target = "oqisprogramm_list"   # PDF → Stabi-Ordner, DFQ → O-Qis (ohne Stempeln)
+                else:
+                    eiqmi = self._choice_dialog(
+                        "Ablage",
+                        f"{key}\n\nWird dieses Programm im EiQMI abgelegt?",
+                        [("Ja", True, "primary"), ("Nein", False, "secondary")])
+                    if eiqmi is None:
+                        break
+                    target = "programm_list" if eiqmi else "oqis_stamp_list"
+                lst = self.config.setdefault(target, [])
+                if key not in lst:
+                    lst.append(key)
+                label = dict(self.PROGRAM_TYPES)[target]
+                self.log_move(key, "Programm zugeordnet", label)
+                changed = True
+        finally:
+            self._scanning = False
         if changed:
             self.save_config()
-        self._scanning = False
-        if changed:
             self.root.after(100, self.scan_folder_now)
-    
+
+    # ── Banner und Aufräumen ───────────────────────────────────────────────────────────────────────────────
+
+    def _update_banners(self, pending):
+        """Blendet den Hinweis auf neue Programme ein/aus (nicht blockierend)"""
+        self.pending_programs = sorted(k for k in pending if k)
+        n = len(self.pending_programs)
+        if n:
+            self.learn_btn.config(text=f"⚠ {n} neue(s) Programm(e) – jetzt zuordnen")
+            if not self._learn_banner_shown:
+                self.learn_btn.pack(fill=tk.X, padx=8, pady=(0, 4), before=self.open_btn)
+                self._learn_banner_shown = True
+        elif self._learn_banner_shown:
+            self.learn_btn.pack_forget()
+            self._learn_banner_shown = False
+
+    def _housekeeping(self, sonstige_path):
+        """Seltene Aufgaben (alle 5 Minuten): Eingang_Sonstige aufräumen (Dateien > 7 Tage)"""
+        now = time.time()
+        if now - getattr(self, "_last_housekeeping", 0) < 300:
+            return
+        self._last_housekeeping = now
+        self.cleanup_archive(sonstige_path)
+
+    # ── Verlauf (Log) ────────────────────────────────────────────────────────
+
+    def log_move(self, filename, action, target=""):
+        """Schreibt einen Eintrag in den Verlauf (Tabelle move_log). Fehler werden ignoriert."""
+        db = self.config.get("db_path", "")
+        if not db:
+            return
+        try:
+            con = sqlite3.connect(db)
+            con.execute("""CREATE TABLE IF NOT EXISTS move_log (
+                               id INTEGER PRIMARY KEY AUTOINCREMENT,
+                               log_date TEXT NOT NULL, filename TEXT, action TEXT, target TEXT)""")
+            con.execute("INSERT INTO move_log (log_date,filename,action,target) VALUES (?,?,?,?)",
+                        (datetime.now().isoformat(timespec='seconds'), filename, action, target))
+            con.commit()
+            con.close()
+        except Exception:
+            pass
+
+    def show_move_log(self):
+        """Verlauf: wohin wurden Dateien verschoben/gespeichert, welche Programme wurden zugeordnet"""
+        rows = []
+        db = self.config.get("db_path", "")
+        try:
+            con = sqlite3.connect(db)
+            rows = con.execute("SELECT log_date,filename,action,target FROM move_log "
+                               "ORDER BY id DESC LIMIT 2000").fetchall()
+            con.close()
+        except Exception:
+            pass
+        dlg = self._dialog("Verlauf", width=900)
+        top = tk.Frame(dlg, bg=self.C_BG)
+        top.pack(fill=tk.X, padx=16, pady=(14, 6))
+        tk.Label(top, text="Filter:", font=self.F_SMALL, bg=self.C_BG, fg=self.C_TEXT).pack(side=tk.LEFT)
+        fborder, fentry = self._entry_field(top)
+        fborder.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
+        box = tk.Frame(dlg, bg=self.C_BG)
+        box.pack(fill=tk.BOTH, expand=True, padx=16, pady=(0, 8))
+        cols = ("Zeit", "Datei / Programm", "Aktion", "Ziel")
+        tree = ttk.Treeview(box, columns=cols, show="headings", height=18)
+        for c, w in zip(cols, (self.s(130), self.s(330), self.s(130), self.s(260))):
+            tree.heading(c, text=c)
+            tree.column(c, width=w, anchor="w")
+        sb = tk.Scrollbar(box, command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        def fill(*_):
+            tree.delete(*tree.get_children())
+            q = fentry.get().strip().lower()
+            for r in rows:
+                vals = (str(r[0]).replace("T", " "), r[1] or "", r[2] or "", r[3] or "")
+                if not q or any(q in v.lower() for v in vals):
+                    tree.insert("", tk.END, values=vals)
+        fentry.bind("<KeyRelease>", fill)
+        fill()
+        foot = tk.Frame(dlg, bg=self.C_BG)
+        foot.pack(fill=tk.X, padx=16, pady=(0, 12))
+        self._btn(foot, "Schließen", command=dlg.destroy, style="secondary").pack(side=tk.RIGHT)
+
+    # ── Programmverwaltung ───────────────────────────────────────────────────
+
+    def show_program_manager(self):
+        """Alle bekannten Programme anzeigen, Typ ändern oder Programm entfernen"""
+        type_labels = [lbl for _, lbl in self.PROGRAM_TYPES]
+        key_by_label = {lbl: k for k, lbl in self.PROGRAM_TYPES}
+        entries = []   # (programm, typ-label), erster Treffer gewinnt bei Doppelten
+        seen = set()
+        for cfg_key, lbl in self.PROGRAM_TYPES:
+            for e in self.config.get(cfg_key, []):
+                e = e.strip()
+                if e and e not in seen:
+                    seen.add(e)
+                    entries.append((e, lbl))
+        entries.sort(key=lambda x: x[0].lower())
+
+        dlg = self._dialog("Programme verwalten", width=860)
+        top = tk.Frame(dlg, bg=self.C_BG)
+        top.pack(fill=tk.X, padx=16, pady=(14, 6))
+        tk.Label(top, text="Suchen:", font=self.F_SMALL, bg=self.C_BG, fg=self.C_TEXT).pack(side=tk.LEFT)
+        fborder, fentry = self._entry_field(top)
+        fborder.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
+        count_lbl = tk.Label(top, text="", font=self.F_SMALL, bg=self.C_BG, fg=self.C_HINT)
+        count_lbl.pack(side=tk.LEFT, padx=(10, 0))
+
+        box = tk.Frame(dlg, bg=self.C_WHITE, highlightthickness=1, highlightbackground=self.C_BORDER)
+        box.pack(fill=tk.BOTH, expand=True, padx=16, pady=(0, 8))
+        cv = tk.Canvas(box, bg=self.C_WHITE, highlightthickness=0, height=self.s(380))
+        sb = tk.Scrollbar(box, orient=tk.VERTICAL, command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        inner = tk.Frame(cv, bg=self.C_WHITE)
+        win = cv.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.bind("<Configure>", lambda e: cv.itemconfig(win, width=e.width))
+        inner.columnconfigure(0, weight=1)
+
+        rows = []   # dict(key, var, frame, removed)
+
+        def mousewheel(e):
+            cv.yview_scroll(int(-1 * e.delta / 120), "units")
+        cv.bind("<MouseWheel>", mousewheel)
+        inner.bind("<MouseWheel>", mousewheel)
+
+        def remove(row):
+            row["removed"] = True
+            row["frame"].destroy()
+            apply_filter()
+
+        for i, (key, lbl) in enumerate(entries):
+            fr = tk.Frame(inner, bg=self.C_WHITE)
+            var = tk.StringVar(value=lbl)
+            tk.Label(fr, text=key, font=self.F_MONO, bg=self.C_WHITE, fg=self.C_TEXT,
+                     anchor="w").pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 8), pady=3)
+            cb = ttk.Combobox(fr, textvariable=var, values=type_labels, state="readonly", width=26)
+            cb.pack(side=tk.LEFT, padx=(0, 6))
+            row = {"key": key, "var": var, "frame": fr, "removed": False, "idx": i}
+            self._btn(fr, "✕", command=lambda r=row: remove(r), style="danger").pack(side=tk.LEFT, padx=(0, 8))
+            for w in (fr,) + tuple(fr.winfo_children()):
+                w.bind("<MouseWheel>", mousewheel)
+            rows.append(row)
+
+        def apply_filter(*_):
+            q = fentry.get().strip().lower()
+            shown = 0
+            for r in rows:
+                if r["removed"]:
+                    continue
+                if not q or q in r["key"].lower():
+                    r["frame"].grid(row=r["idx"], column=0, sticky="ew")
+                    shown += 1
+                else:
+                    r["frame"].grid_remove()
+            total = sum(1 for r in rows if not r["removed"])
+            count_lbl.config(text=f"{shown} von {total}")
+        fentry.bind("<KeyRelease>", apply_filter)
+        apply_filter()
+        if not entries:
+            tk.Label(inner, text="Noch keine Programme gelernt.", font=self.F_BODY,
+                     bg=self.C_WHITE, fg=self.C_HINT).grid(row=0, column=0, pady=20)
+
+        foot = tk.Frame(dlg, bg=self.C_BG)
+        foot.pack(fill=tk.X, padx=16, pady=(0, 12))
+
+        def save():
+            new = {k: [] for k, _ in self.PROGRAM_TYPES}
+            for r in rows:
+                if not r["removed"]:
+                    new[key_by_label[r["var"].get()]].append(r["key"])
+            for k, lst in new.items():
+                self.config[k] = lst
+            for r in rows:
+                if not r["removed"]:
+                    orig = dict(entries).get(r["key"])
+                    if orig != r["var"].get():
+                        self.log_move(r["key"], "Programm umsortiert", r["var"].get())
+                else:
+                    self.log_move(r["key"], "Programm entfernt", "")
+            self.save_config()
+            dlg.destroy()
+            self.update_file_list()
+
+        tk.Label(foot, text="Entfernte Programme werden im Lernmodus beim nächsten Auftreten erneut abgefragt.",
+                 font=self.F_SMALL, bg=self.C_BG, fg=self.C_HINT).pack(side=tk.LEFT)
+        self._btn(foot, "Abbrechen", command=dlg.destroy, style="secondary").pack(side=tk.RIGHT, padx=(6, 0))
+        self._btn(foot, "Speichern", command=save, style="primary").pack(side=tk.RIGHT)
+        dlg.wait_window()
+
     def update_file_list(self):
         """Liste manuell aktualisieren (z.B. bei Checkbox-Änderung)"""
         self.watch_files = []  # Erzwingt Update beim nächsten Scan
@@ -1348,6 +1561,8 @@ class PDFStamperApp:
 
             archive_pdf_path = os.path.join(archive_path, os.path.basename(original_pdf_path))
             self.db_save_entry(pdf_filename, archive_pdf_path)
+            self.log_move(pdf_filename, "Gestempelt (O-Qis)" if to_oqis else "Gestempelt (EiQMI)",
+                          f"PDF → {save_path}; DFQ → {dfq_out}")
 
             self.filename_label.config(text=f"Gespeichert: {out_pdf_name}", fg=self.C_PRIMARY)
             self.close_pdf()
@@ -1935,6 +2150,27 @@ class PDFStamperApp:
         prog_c.pack(fill=tk.X, padx=self.s(20), pady=self.s(16))
 
         prog_editors = {}
+
+        def _open_prog_manager():
+            self.show_program_manager()          # wartet, bis der Dialog geschlossen ist
+            dlg.grab_set()                       # Einstellungsdialog wieder modal
+            # Textfelder mit den (evtl. geänderten) Listen neu füllen
+            for key, (tw, err, uln) in prog_editors.items():
+                tw.delete("1.0", tk.END)
+                tw.insert("1.0", "\n".join(self.config.get(key, [])))
+                tw.tag_remove("invalid_line", "1.0", tk.END)
+                err.config(text="")
+                uln()
+
+        mgr_row = tk.Frame(prog_c, bg=self.C_BG)
+        mgr_row.pack(fill=tk.X, pady=(0, self.s(12)))
+        self._btn(mgr_row, "Programme bearbeiten", command=_open_prog_manager,
+                  style="primary_small").pack(side=tk.LEFT)
+        tk.Label(mgr_row, text="Alle Programme durchsuchen, Typ ändern oder entfernen. "
+                               "Ungespeicherte Änderungen in den Textfeldern gehen dabei verloren.",
+                 font=self.F_SMALL, bg=self.C_BG, fg=self.C_HINT, anchor="w",
+                 wraplength=self.s(420), justify=tk.LEFT).pack(side=tk.LEFT, padx=(self.s(10), 0))
+        tk.Frame(prog_c, bg=self.C_BORDER, height=1).pack(fill=tk.X, pady=(0, self.s(16)))
 
         def _prog_editor(parent, config_key, title, tooltip=None):
             hdr = tk.Frame(parent, bg=self.C_BG)

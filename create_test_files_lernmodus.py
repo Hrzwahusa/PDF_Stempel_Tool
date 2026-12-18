@@ -35,6 +35,14 @@ if SET == "3":
         ("0002 555 555 (C)", "0002 555 555 (d)", "ZZ-EIQMI"),
         ("0002 666 666 (C)", "0002 666 666 (d)", "ZZ-OQIS"),
     ]
+if SET == "5":
+    # Wie Satz 4 (alle vier Antworten), aber neue Namen..
+    PROGRAMME = [
+        ("0005 111 222 (G)", "0005 111 222 (h)", "N5-GEAR4ZF"),
+        ("0005 333 444 (G)", "0005 333 444 (h)", "N5-EIQMI"),
+        ("0005 555 666 (G)", "0005 555 666 (h)", "N5-OQIS"),
+        ("0005 777 888 (G)", "0005 777 888 (h)", "N5-STABI"),
+    ]
 if SET == "4":
     # Neue Namen, alle vier Antworten: Gear4ZF, Stempeltool+EiQMI, Stempeltool ohne EiQMI, Stabilitätsprüfung
     PROGRAMME = [
@@ -44,7 +52,7 @@ if SET == "4":
         ("0003 123 456 (E)", "0003 123 456 (f)", "NEU-STABI"),
     ]
 BASE = {"1": datetime(2026, 6, 15, 8, 0, 0), "2": datetime(2026, 6, 16, 9, 0, 0),
-        "3": datetime(2026, 6, 17, 7, 0, 0), "4": datetime(2026, 6, 18, 7, 0, 0)}.get(SET, datetime(2026, 6, 19, 7, 0, 0))
+        "3": datetime(2026, 6, 17, 7, 0, 0), "4": datetime(2026, 6, 18, 7, 0, 0), "5": datetime(2026, 6, 19, 7, 0, 0)}.get(SET, datetime(2026, 6, 20, 7, 0, 0))
 
 for i, (p1, p2, p3) in enumerate(PROGRAMME):
     for j in range(2):
